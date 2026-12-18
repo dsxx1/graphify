@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -88,7 +89,10 @@ BACKENDS: dict[str, dict] = {
         "pricing": {"input": 0.50, "output": 3.00},  # USD per 1M tokens
         "temperature": 0,
         "reasoning_effort": "low",
-        "max_completion_tokens": 16384,
+        # gemini-2.5-flash supports 65536 output tokens; the old 16384 cap
+        # truncated big extraction chunks -> "invalid JSON" -> wasteful bisection
+        # and lost content. Raised to use the model's headroom.
+        "max_completion_tokens": 48000,
         "vision": True,
     },
     "openai": {
@@ -538,10 +542,58 @@ def _is_vision_image(path: Path) -> bool:
     return path.suffix.lower() in _VISION_IMAGE_EXTENSIONS
 
 
+# ── Scanned-PDF → vision routing (claude-cli) ─────────────────────────────────
+# graphify reads a PDF's text with pypdf (extract_pdf_text). A *scanned* PDF has
+# no text layer, so pypdf returns "" and the file would become a contentless
+# placeholder node. The claude-cli backend, however, reads files by path with
+# Claude Code's multimodal Read tool, which OCRs scanned pages. So for that
+# backend we route text-less PDFs through the path-based vision channel (the same
+# one raster images use) instead of the empty-text channel. Born-digital PDFs
+# (real text layer) stay on the cheap text channel. Disable with
+# GRAPHIFY_PDF_OCR_VISION=0.
+_PDF_TEXT_LAYER_MIN_CHARS = 120  # below this a PDF counts as scanned/contentless
+_PDF_VISION_OCR = False          # enabled per run for path-based backends
+
+
+@functools.lru_cache(maxsize=None)
+def _pdf_has_text_layer(path_str: str) -> bool:
+    """True if pypdf extracts a usable text layer from this PDF (cached per run)."""
+    from graphify.detect import extract_pdf_text
+    try:
+        return len(extract_pdf_text(Path(path_str)).strip()) >= _PDF_TEXT_LAYER_MIN_CHARS
+    except Exception:
+        return False
+
+
+def _set_pdf_vision_mode(backend: str | None) -> None:
+    """Enable scanned-PDF→vision routing for path-based backends (claude-cli)."""
+    global _PDF_VISION_OCR
+    _PDF_VISION_OCR = (
+        backend in _PATH_IMAGE_BACKENDS
+        and os.environ.get("GRAPHIFY_PDF_OCR_VISION", "1").strip() != "0"
+    )
+
+
+def _routes_as_vision(path: Path) -> bool:
+    """Whether a file goes through the path-based vision channel.
+
+    Raster images always do. Scanned (text-less) PDFs do too when
+    `_PDF_VISION_OCR` is on, so Claude reads/OCRs them rather than pypdf emitting
+    an empty placeholder. Used for chunk sizing AND request routing so the two
+    stay consistent — otherwise scanned PDFs (~0 text tokens) would over-pack a
+    single chunk that then asks Claude to Read hundreds of files at once.
+    """
+    if _is_vision_image(path):
+        return True
+    if _PDF_VISION_OCR and path.suffix.lower() == ".pdf":
+        return not _pdf_has_text_layer(str(path))
+    return False
+
+
 def _partition_semantic_files(files: list[Path]) -> tuple[list[Path], list[Path]]:
-    """Split a chunk into (text-like files, raster-image files)."""
-    text_files = [f for f in files if not _is_vision_image(f)]
-    image_files = [f for f in files if _is_vision_image(f)]
+    """Split a chunk into (text-like files, path-based vision files)."""
+    text_files = [f for f in files if not _routes_as_vision(f)]
+    image_files = [f for f in files if _routes_as_vision(f)]
     return text_files, image_files
 
 
@@ -1304,9 +1356,11 @@ def extract_files_direct(
             f"Set {_format_backend_env_keys(backend)} or pass api_key=."
         )
     mdl = model or _default_model_for_backend(backend)
+    _set_pdf_vision_mode(backend)
     # Separate raster images from text-like files. Text goes through _read_files
     # as before; images become structured refs the backend renders as pixels
-    # (vision backends) or as a text reference node (everything else).
+    # (vision backends) or as a text reference node (everything else). For
+    # claude-cli, scanned (text-less) PDFs ride the image/path channel too.
     text_files, image_files = _partition_semantic_files(files)
     user_msg = _read_files(text_files, root)
     vision = _backend_supports_vision(backend)
@@ -1364,9 +1418,10 @@ def _estimate_file_tokens(path: Path) -> int:
     the `=== rel ===` separator. Returns 0 for unreadable paths so they don't
     blow up packing.
     """
-    # Raster images are not read as text; a vision model bills them at a roughly
-    # fixed token cost, so estimate by image count rather than (binary) byte size.
-    if _is_vision_image(path):
+    # Raster images (and scanned PDFs routed to vision) are not read as text; a
+    # vision model bills them at a roughly fixed token cost, so estimate by image
+    # count rather than (binary) byte size.
+    if _routes_as_vision(path):
         return _IMAGE_TOKEN_ESTIMATE
     if _TOKENIZER is None:
         try:
@@ -1412,7 +1467,7 @@ def _pack_chunks_by_tokens(
     for directory in sorted(by_dir):
         for path in by_dir[directory]:
             cost = _estimate_file_tokens(path)
-            is_image = _is_vision_image(path)
+            is_image = _routes_as_vision(path)
             over_budget = current_tokens + cost > token_budget
             over_images = is_image and current_images >= _MAX_IMAGES_PER_CHUNK
             if current and (over_budget or over_images):
@@ -1637,6 +1692,9 @@ def extract_corpus_parallel(
     output_tokens. Failed chunks are logged to stderr and skipped — one bad
     chunk does not abort the run.
     """
+    # Decide scanned-PDF→vision routing BEFORE packing so chunk sizing and the
+    # later per-chunk request agree on what counts as a (path-based) image.
+    _set_pdf_vision_mode(backend)
     if token_budget is not None:
         chunks = _pack_chunks_by_tokens(files, token_budget=token_budget)
     else:

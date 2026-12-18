@@ -1,0 +1,8 @@
+# Generic STRUCTURAL split for heavy generated modules (no business domains):
+# one catch-all block; --split-oversize then recursively slices it into
+# <target sub-blocks by source-folder/file path. Reusable across modules.
+target_block_nodes: 2500
+fallback_block: _прочее
+blocks:
+  - name: Структура
+    match: ["."]

@@ -45,8 +45,66 @@ if (args.Length < 1)
         "Usage:\n" +
         "  roslyn-extractor <file.vb|file.cs>\n" +
         "  roslyn-extractor --batch <file1> <file2> ...\n" +
-        "  roslyn-extractor --project <directory>");
+        "  roslyn-extractor --project <directory> [--refs <dir|listfile>]\n" +
+        "  roslyn-extractor --project-filelist <list> [ctx] [--refs <dir|listfile>]\n" +
+        "\n" +
+        "  --refs adds 3rd-party/sibling assemblies (e.g. a deployed app folder)\n" +
+        "         so cross-file calls into those types bind to real symbols.\n" +
+        "         Value is a directory of *.dll OR a text file of dll/dir paths.");
     Environment.Exit(1);
+}
+
+// ── Optional flags, stripped here so positional mode args below are unaffected.
+//   --refs <dir|listfile>          metadata references for the shared Compilation
+//   --internal-asms <names|file>   sibling/business assembly simple-names whose
+//                                   (metadata) methods become cross-module call edges
+// Only the project / project-filelist modes (one Compilation) consume these.
+string? StripFlag(string flag)
+{
+    var idx = Array.IndexOf(args, flag);
+    if (idx < 0) return null;
+    if (idx + 1 >= args.Length)
+    {
+        Console.Error.WriteLine($"{flag} requires a value");
+        Environment.Exit(1);
+    }
+    var val = args[idx + 1];
+    var kept = new List<string>();
+    for (int i = 0; i < args.Length; i++)
+    {
+        if (i == idx || i == idx + 1) continue;
+        kept.Add(args[i]);
+    }
+    args = kept.ToArray();
+    return val;
+}
+
+string? refsPath = StripFlag("--refs");
+string? internalAsmsArg = StripFlag("--internal-asms");
+
+HashSet<string>? internalAsms = null;
+if (!string.IsNullOrWhiteSpace(internalAsmsArg))
+{
+    IEnumerable<string> names = File.Exists(internalAsmsArg)
+        ? File.ReadAllLines(internalAsmsArg)
+        : internalAsmsArg.Split(',');
+    internalAsms = new HashSet<string>(
+        names.Select(n => n.Trim()).Where(n => n.Length > 0 && !n.StartsWith("#")),
+        StringComparer.OrdinalIgnoreCase);
+}
+
+// ROSLYN_DIAG=1 → tally where resolved metadata calls actually go (to stderr).
+Dictionary<string, int>? diagTally =
+    Environment.GetEnvironmentVariable("ROSLYN_DIAG") == "1"
+        ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        : null;
+
+void PrintDiag()
+{
+    if (diagTally == null || diagTally.Count == 0) return;
+    Console.Error.WriteLine("[diag] resolved metadata-call targets by assembly (top 30):");
+    foreach (var kv in diagTally.OrderByDescending(k => k.Value).Take(30))
+        Console.Error.WriteLine($"[diag] {kv.Value,8}  {kv.Key}");
 }
 
 if (args[0] == "--batch")
@@ -94,13 +152,15 @@ else if (args[0] == "--project")
     var vbFiles = Directory.GetFiles(dir, "*.vb", SearchOption.AllDirectories);
     var csFiles = Directory.GetFiles(dir, "*.cs", SearchOption.AllDirectories);
 
+    var references = RefLoader.Load(refsPath);
+
     GraphResult result;
     if (vbFiles.Length > 0 && csFiles.Length == 0)
-        result = VBExtractor.ExtractProject(vbFiles);
+        result = VBExtractor.ExtractProject(vbFiles, null, references, internalAsms, diagTally);
     else if (csFiles.Length > 0 && vbFiles.Length == 0)
-        result = CSharpExtractor.ExtractProject(csFiles);
+        result = CSharpExtractor.ExtractProject(csFiles, references);
     else if (vbFiles.Length > 0)
-        result = VBExtractor.ExtractProject(vbFiles);   // mixed: prefer VB
+        result = VBExtractor.ExtractProject(vbFiles, null, references, internalAsms, diagTally);  // mixed: prefer VB
     else
     {
         Console.Error.WriteLine("No .vb or .cs files found in directory");
@@ -109,6 +169,7 @@ else if (args[0] == "--project")
     }
 
     Console.WriteLine(JsonSerializer.Serialize(result, jsonOpts));
+    PrintDiag();
 }
 else if (args[0] == "--project-filelist")
 {
@@ -147,10 +208,12 @@ else if (args[0] == "--project-filelist")
             .Where(l => l.EndsWith(".vb", StringComparison.OrdinalIgnoreCase) && File.Exists(l))
             .ToArray();
     }
+    var references = RefLoader.Load(refsPath);
     var result = (cs.Length > 0 && vb.Length == 0)
-        ? CSharpExtractor.ExtractProject(cs)
-        : VBExtractor.ExtractProject(vb, ctxVb);
+        ? CSharpExtractor.ExtractProject(cs, references)
+        : VBExtractor.ExtractProject(vb, ctxVb, references, internalAsms, diagTally);
     Console.WriteLine(JsonSerializer.Serialize(result, jsonOpts));
+    PrintDiag();
 }
 else
 {
@@ -405,6 +468,72 @@ static class Helpers
     }
 }
 
+// ── Metadata reference loader (--refs) ───────────────────────────────────────
+
+static class RefLoader
+{
+    /// <summary>
+    /// Build the metadata references for a shared Compilation. Always includes the
+    /// runtime corlib; when <paramref name="refsPath"/> is given it also adds every
+    /// managed *.dll from a directory (top level only) or the dll/dir paths listed
+    /// in a text file. Localization satellites (*.resources.dll) and unreadable /
+    /// native DLLs are skipped. Deduped by file name. Returns corlib-only when
+    /// refsPath is null/empty (historical behaviour).
+    /// </summary>
+    public static List<MetadataReference> Load(string? refsPath)
+    {
+        var refs = new List<MetadataReference>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddFile(string dll)
+        {
+            try
+            {
+                if (!File.Exists(dll)) return;
+                var name = Path.GetFileName(dll);
+                if (name.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase)) return;
+                if (!seen.Add(name)) return;                 // dedup by file name
+                refs.Add(MetadataReference.CreateFromFile(Path.GetFullPath(dll)));
+            }
+            catch { /* native/unmanaged or locked DLL — not a valid metadata ref */ }
+        }
+
+        void AddDir(string dir)
+        {
+            foreach (var dll in Directory.GetFiles(dir, "*.dll", SearchOption.TopDirectoryOnly))
+                TryAddFile(dll);
+        }
+
+        // Runtime core first (so its identity wins on dedup).
+        TryAddFile(Helpers.ResolveCorLib());
+
+        if (!string.IsNullOrWhiteSpace(refsPath))
+        {
+            if (Directory.Exists(refsPath))
+            {
+                AddDir(refsPath);
+            }
+            else if (File.Exists(refsPath))
+            {
+                foreach (var raw in File.ReadAllLines(refsPath))
+                {
+                    var p = raw.Trim();
+                    if (p.Length == 0 || p.StartsWith("#")) continue;
+                    if (Directory.Exists(p)) AddDir(p);
+                    else TryAddFile(p);
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"[refs] path not found, using corlib only: {refsPath}");
+            }
+            Console.Error.WriteLine($"[refs] {refs.Count} metadata references loaded from {refsPath}");
+        }
+
+        return refs;
+    }
+}
+
 // ── VB.NET extractor ─────────────────────────────────────────────────────────
 
 static class VBExtractor
@@ -424,9 +553,16 @@ static class VBExtractor
     /// dropped (they are not graph nodes); calls between extract files resolve
     /// cross-file semantically.
     /// </summary>
-    public static GraphResult ExtractProject(string[] extractFiles, string[]? contextFiles)
+    public static GraphResult ExtractProject(string[] extractFiles, string[]? contextFiles,
+                                              List<MetadataReference>? references = null,
+                                              HashSet<string>? internalAsms = null,
+                                              Dictionary<string, int>? diagTally = null)
     {
-        var mscorlib = MetadataReference.CreateFromFile(Helpers.ResolveCorLib());
+        // references already includes corlib when supplied via --refs; otherwise
+        // fall back to corlib-only (unchanged historical behaviour).
+        var refs = (references != null && references.Count > 0)
+            ? references
+            : new List<MetadataReference> { MetadataReference.CreateFromFile(Helpers.ResolveCorLib()) };
 
         SyntaxTree Parse(string fp) =>
             VisualBasicSyntaxTree.ParseText(
@@ -439,7 +575,7 @@ static class VBExtractor
         var compilation = VisualBasicCompilation.Create(
             "RoslynProject",
             syntaxTrees: extractTrees.Concat(contextTrees),
-            references: new[] { mscorlib },
+            references: refs,
             options: new VisualBasicCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         // Only files in the extract set produce nodes / are valid call targets.
@@ -452,7 +588,8 @@ static class VBExtractor
 
         foreach (var tree in extractTrees)
         {
-            var partial = ExtractFromTree(tree, compilation.GetSemanticModel(tree), globalSeen, extractPaths);
+            var partial = ExtractFromTree(tree, compilation.GetSemanticModel(tree), globalSeen,
+                                          extractPaths, internalAsms, diagTally);
             allNodes.AddRange(partial.Nodes);
             allEdges.AddRange(partial.Edges);
             allRawCalls.AddRange(partial.RawCalls);
@@ -482,7 +619,9 @@ static class VBExtractor
     /// <summary>Core extraction logic — shared between single-file and project modes.</summary>
     public static GraphResult ExtractFromTree(
         SyntaxTree syntaxTree, SemanticModel model, HashSet<string> seen,
-        HashSet<string>? extractPaths = null)
+        HashSet<string>? extractPaths = null,
+        HashSet<string>? internalAsms = null,
+        Dictionary<string, int>? diagTally = null)
     {
         var filePath = syntaxTree.FilePath;
         var root  = syntaxTree.GetRoot();
@@ -888,6 +1027,35 @@ static class VBExtractor
                         }
                         continue;
                     }
+
+                    // Metadata method (no source in this Compilation): a call into a
+                    // referenced assembly — resolvable only when --refs supplied the DLL.
+                    // Tally where these go (diagnostics) and, for the project's own
+                    // sibling/business assemblies (--internal-asms), emit a cross-module
+                    // "calls" edge to an external node. DevExpress/System/3rd-party are
+                    // left as raw_calls (UI/runtime noise the user trims).
+                    if (declRefs.Length == 0 && def.ContainingType != null
+                        && def.ContainingAssembly != null
+                        && !string.IsNullOrEmpty(def.ContainingType.Name))
+                    {
+                        var asm = def.ContainingAssembly.Name;
+                        if (diagTally != null)
+                        {
+                            diagTally.TryGetValue(asm, out var c);
+                            diagTally[asm] = c + 1;
+                        }
+                        if (internalAsms != null && internalAsms.Contains(asm)
+                            && !Helpers.IsVBKeyword(def.Name))
+                        {
+                            var extId = Helpers.MakeId(asm, def.ContainingType.Name, def.Name);
+                            if (seen.Add(extId))
+                                nodes.Add(new GraphNode(extId, $"{def.ContainingType.Name}.{def.Name}()",
+                                                        "external", asm, "L0", "external_method"));
+                            if (extId != callerNid && callPairs.Add(callerNid + "\t" + extId))
+                                edges.Add(new GraphEdge(callerNid, extId, "calls", "INFERRED", strPath, clrSem, 1.0));
+                            continue;
+                        }
+                    }
                 }
 
                 // 2)/3) Syntactic fallback (single-file / batch mode: no cross-file compilation).
@@ -923,9 +1091,12 @@ static class VBExtractor
 
 static class CSharpExtractor
 {
-    public static GraphResult ExtractProject(string[] filePaths)
+    public static GraphResult ExtractProject(string[] filePaths,
+                                             List<MetadataReference>? references = null)
     {
-        var mscorlib = MetadataReference.CreateFromFile(Helpers.ResolveCorLib());
+        var refs = (references != null && references.Count > 0)
+            ? references
+            : new List<MetadataReference> { MetadataReference.CreateFromFile(Helpers.ResolveCorLib()) };
         var trees = filePaths
             .Where(File.Exists)
             .Select(fp => CSharpSyntaxTree.ParseText(
@@ -936,7 +1107,7 @@ static class CSharpExtractor
         var compilation = CSharpCompilation.Create(
             "RoslynProject",
             syntaxTrees: trees,
-            references: new[] { mscorlib },
+            references: refs,
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         var allNodes  = new List<GraphNode>();

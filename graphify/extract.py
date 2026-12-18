@@ -4234,6 +4234,26 @@ def _roslyn_exe() -> "Path | None":
     return None
 
 
+def _roslyn_ref_flags() -> "list[str]":
+    """Opt-in cross-call resolution: when GRAPHIFY_ROSLYN_REFS points at a folder
+    (or list-file) of managed DLLs — e.g. a deployed-app dir full of DevExpress +
+    sibling assemblies — append --refs so Roslyn resolves calls into those types
+    instead of dropping them into unresolved raw_calls. GRAPHIFY_ROSLYN_INTERNAL_ASMS
+    (comma-list or UTF-8 file of sibling business assembly names) turns calls into
+    those into cross-module external_method edges. Both flags are parsed globally
+    by the extractor, so they apply in --batch/--project/--project-filelist alike.
+    Default (env unset) = empty list = current corlib-only behaviour, unchanged."""
+    import os as _os
+    flags: list[str] = []
+    refs = (_os.environ.get("GRAPHIFY_ROSLYN_REFS") or "").strip()
+    if refs:
+        flags += ["--refs", refs]
+    internal = (_os.environ.get("GRAPHIFY_ROSLYN_INTERNAL_ASMS") or "").strip()
+    if internal:
+        flags += ["--internal-asms", internal]
+    return flags
+
+
 def _roslyn_extract(path: Path) -> dict | None:
     """Single-file Roslyn extraction. Returns dict or None on failure/unavailable."""
     import json as _json
@@ -4275,7 +4295,7 @@ def roslyn_extract_batch(paths: "list[Path]") -> "list[dict]":
 
     try:
         proc = _sub.run(
-            [str(_exe), "--batch"] + [str(p.resolve()) for p in paths],
+            [str(_exe), "--batch"] + [str(p.resolve()) for p in paths] + _roslyn_ref_flags(),
             capture_output=True,
             timeout=max(60, len(paths) * 2),
         )
@@ -4321,7 +4341,7 @@ def roslyn_extract_project(directory: Path) -> "dict | None":
         return None
     try:
         proc = _sub.run(
-            [str(_exe), "--project", str(directory.resolve())],
+            [str(_exe), "--project", str(directory.resolve())] + _roslyn_ref_flags(),
             capture_output=True,
             timeout=120,
         )
